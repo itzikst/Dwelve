@@ -1,0 +1,29 @@
+{
+  "name": "dwelve",
+  "version": "1.0.0",
+  "description": "Dwelve - Academic Paper Bibliography Scanner & Reference Extractor",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "keywords": [
+    "academic",
+    "bibliography",
+    "references",
+    "doi",
+    "openalex",
+    "arxiv",
+    "crossref",
+    "citations"
+  ],
+  "author": "Dwelve Team",
+  "license": "ISC",
+  "dependencies": {
+    "cheerio": "^1.0.0",
+    "cors": "^2.8.5",
+    "express": "^4.21.2"
+  }
+}
