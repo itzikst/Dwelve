@@ -16,7 +16,13 @@
     searchQuery: '',
     sortColumn: 'index',
     sortAscending: true,
-    isScanning: false
+    isScanning: false,
+    scanGeneration: 0,
+    analysisCache: new Map(),
+    expandedRowIndex: null,
+    geminiServerConfigured: false,
+    isBatchAnalyzing: false,
+    batchAbortController: null
   };
 
   // DOM Elements
@@ -76,6 +82,19 @@
     pillCountDoi: document.getElementById('pillCountDoi'),
     pillCountNoDoi: document.getElementById('pillCountNoDoi'),
     copyAllDoisBtn: document.getElementById('copyAllDoisBtn'),
+    analyzeAllBtn: document.getElementById('analyzeAllBtn'),
+    analyzeAllBtnText: document.getElementById('analyzeAllBtnText'),
+    batchProgressPanel: document.getElementById('batchProgressPanel'),
+    batchStatusTitle: document.getElementById('batchStatusTitle'),
+    batchProgressCount: document.getElementById('batchProgressCount'),
+    batchProgressEta: document.getElementById('batchProgressEta'),
+    batchModelBadge: document.getElementById('batchModelBadge'),
+    batchDismissBtn: document.getElementById('batchDismissBtn'),
+    batchProgressFill: document.getElementById('batchProgressFill'),
+    batchCurrentItem: document.getElementById('batchCurrentItem'),
+    batchHighlights: document.getElementById('batchHighlights'),
+    batchTopPaper: document.getElementById('batchTopPaper'),
+    batchRoleChips: document.getElementById('batchRoleChips'),
     exportDropdownBtn: document.getElementById('exportDropdownBtn'),
     exportMenu: document.getElementById('exportMenu'),
 
@@ -133,6 +152,8 @@
       const res = await fetch('/api/health');
       if (res.ok) {
         elements.apiStatus.classList.remove('offline');
+        const data = await res.json();
+        appState.geminiServerConfigured = Boolean(data?.geminiConfigured);
       }
     } catch {
       elements.apiStatus.title = 'Backend Offline';
@@ -221,7 +242,7 @@
           appState.sortAscending = !appState.sortAscending;
         } else {
           appState.sortColumn = col;
-          appState.sortAscending = true;
+          appState.sortAscending = col === 'importance' ? false : true;
         }
         updateSortIndicators();
         applyFilterAndRender();
@@ -230,6 +251,22 @@
 
     // Copy all DOIs
     elements.copyAllDoisBtn.addEventListener('click', copyAllResolvedDois);
+
+    // Batch Analyze All
+    if (elements.analyzeAllBtn) {
+      elements.analyzeAllBtn.addEventListener('click', () => {
+        if (appState.isBatchAnalyzing) {
+          cancelBatchAnalysis();
+        } else {
+          startBatchAnalysis();
+        }
+      });
+    }
+    if (elements.batchDismissBtn) {
+      elements.batchDismissBtn.addEventListener('click', () => {
+        elements.batchProgressPanel.classList.add('hidden');
+      });
+    }
 
     // Export dropdown toggle
     elements.exportDropdownBtn.addEventListener('click', (e) => {
@@ -362,12 +399,25 @@
   // Results Display & Stats
   // =========================================================================
 
-  function displayResults(data) {
+  function displayResults(data, options = {}) {
+    if (!options.preserveAnalysis) {
+      cancelBatchAnalysis();
+      if (elements.batchProgressPanel) {
+        elements.batchProgressPanel.classList.add('hidden');
+      }
+      appState.scanGeneration += 1;
+      appState.analysisCache.clear();
+      appState.expandedRowIndex = null;
+      appState.sortColumn = 'index';
+      appState.sortAscending = true;
+      updateSortIndicators();
+    }
+
     appState.rawData = data;
     appState.paper = data.paper || {};
     appState.references = (data.references || []).map((ref, idx) => ({
       ...ref,
-      originalIndex: idx + 1
+      originalIndex: ref.originalIndex || idx + 1
     }));
     appState.activeFilter = 'all';
     appState.searchQuery = '';
@@ -451,35 +501,58 @@
     if (appState.searchQuery) {
       const q = appState.searchQuery;
       filtered = filtered.filter(r => {
+        const role = appState.analysisCache.get(r.originalIndex)?.role || '';
         return (
           (r.title && r.title.toLowerCase().includes(q)) ||
           (r.authors && r.authors.toLowerCase().includes(q)) ||
           (r.venue && r.venue.toLowerCase().includes(q)) ||
           (r.doi && r.doi.toLowerCase().includes(q)) ||
-          (r.year && r.year.includes(q))
+          (r.year && r.year.includes(q)) ||
+          (role && role.toLowerCase().includes(q))
         );
       });
     }
 
     // 3. Sorting
     filtered.sort((a, b) => {
-      let valA = a[appState.sortColumn] || '';
-      let valB = b[appState.sortColumn] || '';
-
       if (appState.sortColumn === 'index') {
-        valA = a.originalIndex || 0;
-        valB = b.originalIndex || 0;
+        const valA = a.originalIndex || 0;
+        const valB = b.originalIndex || 0;
         return appState.sortAscending ? valA - valB : valB - valA;
       }
 
       if (appState.sortColumn === 'year') {
-        valA = parseInt(valA, 10) || 0;
-        valB = parseInt(valB, 10) || 0;
+        const valA = parseInt(a.year, 10) || 0;
+        const valB = parseInt(b.year, 10) || 0;
         return appState.sortAscending ? valA - valB : valB - valA;
       }
 
-      const strA = String(valA).toLowerCase();
-      const strB = String(valB).toLowerCase();
+      if (appState.sortColumn === 'importance') {
+        const scoreA = appState.analysisCache.get(a.originalIndex)?.importanceScore;
+        const scoreB = appState.analysisCache.get(b.originalIndex)?.importanceScore;
+        const hasA = Number.isFinite(Number(scoreA));
+        const hasB = Number.isFinite(Number(scoreB));
+        if (!hasA && !hasB) return (a.originalIndex || 0) - (b.originalIndex || 0);
+        if (!hasA) return 1;
+        if (!hasB) return -1;
+        const diff = appState.sortAscending
+          ? Number(scoreA) - Number(scoreB)
+          : Number(scoreB) - Number(scoreA);
+        return diff !== 0 ? diff : (a.originalIndex || 0) - (b.originalIndex || 0);
+      }
+
+      if (appState.sortColumn === 'purpose') {
+        const roleA = appState.analysisCache.get(a.originalIndex)?.role || '';
+        const roleB = appState.analysisCache.get(b.originalIndex)?.role || '';
+        if (!roleA && !roleB) return (a.originalIndex || 0) - (b.originalIndex || 0);
+        if (!roleA) return 1;
+        if (!roleB) return -1;
+        const cmp = roleA.toLowerCase().localeCompare(roleB.toLowerCase());
+        return appState.sortAscending ? cmp : -cmp;
+      }
+
+      const strA = String(a[appState.sortColumn] || '').toLowerCase();
+      const strB = String(b[appState.sortColumn] || '').toLowerCase();
       const cmp = strA.localeCompare(strB);
       return appState.sortAscending ? cmp : -cmp;
     });
@@ -517,19 +590,26 @@
 
     items.forEach((ref, idx) => {
       const tr = document.createElement('tr');
+      const rowIndex = ref.originalIndex || idx + 1;
+      tr.className = 'ref-row';
+      tr.dataset.idx = String(rowIndex);
 
       const hasDoi = Boolean(ref.doi && ref.doi.trim().length > 0);
       const doiLink = hasDoi ? `https://doi.org/${encodeURIComponent(ref.doi)}` : '';
       const paperLink = ref.url || doiLink;
 
+      const cachedAnalysis = appState.analysisCache.get(rowIndex);
+
       tr.innerHTML = `
-        <td class="col-index">${ref.originalIndex || idx + 1}</td>
+        <td class="col-index">${rowIndex}</td>
         <td class="col-title">
           ${paperLink ? `<a href="${paperLink}" target="_blank" rel="noopener noreferrer" class="ref-title-link">${escapeHtml(ref.title)}</a>` : `<span>${escapeHtml(ref.title)}</span>`}
           ${ref.venue ? `<span class="ref-venue">${escapeHtml(ref.venue)}</span>` : ''}
         </td>
         <td class="col-authors">${escapeHtml(ref.authors || 'Unknown')}</td>
         <td class="col-year">${escapeHtml(ref.year || '—')}</td>
+        <td class="col-purpose">${renderPurposeCellHtml(cachedAnalysis)}</td>
+        <td class="col-importance">${renderImportanceCellHtml(cachedAnalysis)}</td>
         <td class="col-doi">
           ${hasDoi ? `
             <a href="${doiLink}" target="_blank" rel="noopener noreferrer" class="doi-pill has-doi" title="${ref.doi}">
@@ -556,18 +636,40 @@
                 </svg>
               </button>
             ` : `
-              <button class="table-icon-btn find-doi-btn" data-title="${escapeHtml(ref.title)}" data-idx="${ref.originalIndex}" title="Search Crossref for DOI">
+              <button class="table-icon-btn find-doi-btn" data-title="${escapeHtml(ref.title)}" data-idx="${rowIndex}" title="Search Crossref for DOI">
                 <svg viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="2" fill="none">
                   <circle cx="11" cy="11" r="8"></circle>
                   <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
                 </svg>
               </button>
             `}
+            <span class="row-expand-chevron" title="Analyze citation with Gemini" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </span>
           </div>
         </td>
       `;
 
+      tr.addEventListener('click', (e) => {
+        if (e.target.closest('a, button')) return;
+        toggleRowAnalysis(ref, tr);
+      });
+
       fragment.appendChild(tr);
+
+      if (appState.expandedRowIndex === rowIndex) {
+        tr.classList.add('expanded');
+        const detailRow = createAnalysisDetailRow();
+        fragment.appendChild(detailRow);
+        const cached = appState.analysisCache.get(rowIndex);
+        if (cached) {
+          renderAnalysisResult(detailRow.querySelector('.analysis-panel'), cached, ref, tr);
+        } else {
+          renderAnalysisLoading(detailRow.querySelector('.analysis-panel'));
+        }
+      }
     });
 
     elements.referencesTbody.appendChild(fragment);
@@ -616,7 +718,7 @@
         displayResults({
           ...appState.rawData,
           references: appState.references
-        });
+        }, { preserveAnalysis: true });
       } else {
         showToast('No matching DOI found in registry', true);
         btnElement.innerHTML = `✕`;
@@ -667,10 +769,14 @@
       downloadFile(`${seedTitle}_citations.ris`, ris, 'application/x-research-info-systems');
       showToast('Exported RIS file');
     } else if (format === 'json') {
+      const enrichedRefs = items.map(r => {
+        const analysis = appState.analysisCache.get(r.originalIndex);
+        return analysis ? { ...r, analysis } : r;
+      });
       const json = JSON.stringify({
         sourcePaper: appState.paper,
         totalReferences: items.length,
-        references: items
+        references: enrichedRefs
       }, null, 2);
       downloadFile(`${seedTitle}_citations.json`, json, 'application/json');
       showToast('Exported JSON file');
@@ -696,16 +802,31 @@
   }
 
   function generateCSV(items) {
-    const headers = ['#', 'Title', 'Authors', 'Year', 'DOI', 'URL', 'Venue'];
-    const rows = items.map((r, idx) => [
-      r.originalIndex || idx + 1,
-      `"${(r.title || '').replace(/"/g, '""')}"`,
-      `"${(r.authors || '').replace(/"/g, '""')}"`,
-      r.year || '',
-      `"${(r.doi || '').replace(/"/g, '""')}"`,
-      `"${(r.url || '').replace(/"/g, '""')}"`,
-      `"${(r.venue || '').replace(/"/g, '""')}"`
-    ]);
+    const hasAnyAnalysis = appState.analysisCache.size > 0;
+    const headers = hasAnyAnalysis
+      ? ['#', 'Title', 'Authors', 'Year', 'DOI', 'URL', 'Venue', 'Role', 'Role Confidence', 'Importance (1-100)', 'Importance Confidence']
+      : ['#', 'Title', 'Authors', 'Year', 'DOI', 'URL', 'Venue'];
+    const rows = items.map((r, idx) => {
+      const base = [
+        r.originalIndex || idx + 1,
+        `"${(r.title || '').replace(/"/g, '""')}"`,
+        `"${(r.authors || '').replace(/"/g, '""')}"`,
+        r.year || '',
+        `"${(r.doi || '').replace(/"/g, '""')}"`,
+        `"${(r.url || '').replace(/"/g, '""')}"`,
+        `"${(r.venue || '').replace(/"/g, '""')}"`
+      ];
+      if (hasAnyAnalysis) {
+        const a = appState.analysisCache.get(r.originalIndex);
+        base.push(
+          `"${(a?.role || '').replace(/"/g, '""')}"`,
+          a?.roleConfidence ?? '',
+          a?.importanceScore ?? '',
+          a?.importanceConfidence ?? ''
+        );
+      }
+      return base;
+    });
 
     return [headers.join(','), ...rows.map(row => row.join(','))].join('\n');
   }
@@ -797,6 +918,529 @@
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#039;');
+  }
+
+  // =========================================================================
+  // Gemini Citation Analysis (Row Expand)
+  // =========================================================================
+
+  function createAnalysisDetailRow() {
+    const detailRow = document.createElement('tr');
+    detailRow.className = 'analysis-detail-row';
+    detailRow.innerHTML = '<td colspan="8" class="analysis-detail-cell"><div class="analysis-panel"></div></td>';
+    return detailRow;
+  }
+
+  function collapseExpandedRows() {
+    elements.referencesTbody.querySelectorAll('tr.ref-row.expanded').forEach(r => r.classList.remove('expanded'));
+    elements.referencesTbody.querySelectorAll('tr.analysis-detail-row').forEach(r => r.remove());
+  }
+
+  function getScoreToneClass(score) {
+    const n = Number(score);
+    if (n >= 70) return 'tone-high';
+    if (n >= 40) return 'tone-medium';
+    return 'tone-low';
+  }
+
+  function renderAnalysisLoading(panel) {
+    panel.innerHTML = `
+      <div class="analysis-loading">
+        <div class="analysis-spinner"></div>
+        <span>Analyzing citation role &amp; claim importance with Gemini...</span>
+        <div class="analysis-mini-bar"><div class="analysis-mini-bar-fill"></div></div>
+      </div>
+    `;
+  }
+
+  function renderAnalysisResult(panel, analysis, ref, tr) {
+    const impScore = Number(analysis.importanceScore) || 0;
+    const roleConf = Number(analysis.roleConfidence) || 0;
+    const impConf = Number(analysis.importanceConfidence) || 0;
+    const impTone = getScoreToneClass(impScore);
+    const roleConfTone = getScoreToneClass(roleConf);
+    const impConfTone = getScoreToneClass(impConf);
+
+    const ev = analysis.evidence || {};
+    const evidencePills = [];
+    if (ev.citationContextCount > 0) {
+      evidencePills.push(`<span class="evidence-pill highlight">In-text contexts (${ev.citationContextCount})</span>`);
+    }
+    if (ev.hasOriginalAbstract || ev.hasCitedAbstract) {
+      const absLabel = ev.hasOriginalAbstract && ev.hasCitedAbstract
+        ? 'Both abstracts'
+        : (ev.hasOriginalAbstract ? 'Original abstract' : 'Cited abstract');
+      evidencePills.push(`<span class="evidence-pill highlight">${absLabel}</span>`);
+    }
+    if (evidencePills.length === 0) {
+      evidencePills.push('<span class="evidence-pill">Metadata only</span>');
+    }
+    if (ev.isInfluential === true) {
+      evidencePills.push('<span class="evidence-pill highlight">Influential citation</span>');
+    }
+    if (analysis.model) {
+      evidencePills.push(`<span class="evidence-pill">${escapeHtml(analysis.model)}</span>`);
+    }
+
+    panel.innerHTML = `
+      <div class="analysis-grid">
+        <div class="analysis-card">
+          <div class="analysis-card-header">
+            <span class="analysis-card-title">Role in Original Paper</span>
+          </div>
+          <span class="role-badge">${escapeHtml(analysis.role)}</span>
+          <p class="analysis-explanation">${escapeHtml(analysis.roleExplanation)}</p>
+          <div class="confidence-row">
+            <span class="confidence-label">Role Confidence</span>
+            <div class="confidence-meter">
+              <div class="confidence-track">
+                <div class="confidence-fill" style="width: ${Math.max(0, Math.min(100, roleConf))}%"></div>
+              </div>
+              <span class="confidence-badge ${roleConfTone}">${roleConf}%</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="analysis-card">
+          <div class="analysis-card-header">
+            <span class="analysis-card-title">Importance for Supporting Claims</span>
+          </div>
+          <div class="importance-score-row">
+            <span class="importance-score-value ${impTone}">${impScore}</span>
+            <span class="importance-score-max">/ 100</span>
+          </div>
+          <div class="score-bar-track">
+            <div class="score-bar-fill ${impTone}" style="width: ${Math.max(1, Math.min(100, impScore))}%"></div>
+          </div>
+          <p class="analysis-explanation">${escapeHtml(analysis.importanceExplanation)}</p>
+          <div class="confidence-row">
+            <span class="confidence-label">Importance Confidence</span>
+            <div class="confidence-meter">
+              <div class="confidence-track">
+                <div class="confidence-fill" style="width: ${Math.max(0, Math.min(100, impConf))}%"></div>
+              </div>
+              <span class="confidence-badge ${impConfTone}">${impConf}%</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="analysis-footer">
+        <div class="evidence-pills">${evidencePills.join('')}</div>
+        <button type="button" class="action-btn secondary-btn analysis-reanalyze-btn">Re-analyze</button>
+      </div>
+    `;
+
+    panel.querySelector('.analysis-reanalyze-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleRowAnalysis(ref, tr, true);
+    });
+  }
+
+  function renderAnalysisError(panel, message, ref, tr) {
+    panel.innerHTML = `
+      <div class="analysis-error-box">
+        <p>${escapeHtml(message)}</p>
+        <div>
+          <button type="button" class="action-btn secondary-btn analysis-retry-btn">Retry</button>
+        </div>
+      </div>
+    `;
+    panel.querySelector('.analysis-retry-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleRowAnalysis(ref, tr, true);
+    });
+  }
+
+  async function toggleRowAnalysis(ref, tr, forceRefresh = false) {
+    const rowIndex = ref.originalIndex;
+    const isAlreadyExpanded = appState.expandedRowIndex === rowIndex && tr.classList.contains('expanded');
+
+    if (isAlreadyExpanded && !forceRefresh) {
+      collapseExpandedRows();
+      appState.expandedRowIndex = null;
+      return;
+    }
+
+    collapseExpandedRows();
+    appState.expandedRowIndex = rowIndex;
+    tr.classList.add('expanded');
+
+    const detailRow = createAnalysisDetailRow();
+    tr.after(detailRow);
+    const panel = detailRow.querySelector('.analysis-panel');
+
+    if (!forceRefresh && appState.analysisCache.has(rowIndex)) {
+      renderAnalysisResult(panel, appState.analysisCache.get(rowIndex), ref, tr);
+      return;
+    }
+
+    renderAnalysisLoading(panel);
+    const requestGeneration = appState.scanGeneration;
+
+    try {
+      const response = await fetch('/api/analyze-citation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          originalPaper: appState.paper,
+          citedPaper: ref
+        })
+      });
+
+      const data = await response.json();
+
+      if (requestGeneration !== appState.scanGeneration) {
+        return;
+      }
+
+      if (!response.ok || !data.success || !data.analysis) {
+        throw new Error(data?.error || 'Failed to analyze citation with Gemini.');
+      }
+
+      appState.analysisCache.set(rowIndex, data.analysis);
+      updateRowAnalysisCellsInDom(rowIndex, data.analysis);
+      sortByImportanceDescending();
+
+      if (appState.expandedRowIndex === rowIndex) {
+        const updatedRow = elements.referencesTbody.querySelector(`tr.ref-row[data-idx="${rowIndex}"]`);
+        if (updatedRow) {
+          updatedRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+      }
+    } catch (err) {
+      if (requestGeneration === appState.scanGeneration && appState.expandedRowIndex === rowIndex && detailRow.isConnected) {
+        renderAnalysisError(panel, err.message || 'Analysis failed.', ref, tr);
+      }
+    }
+  }
+
+  function renderPurposeCellHtml(analysis) {
+    if (!analysis || !analysis.role) {
+      return '<span class="cell-unknown">Unknown</span>';
+    }
+    const conf = Number.isFinite(Number(analysis.roleConfidence)) ? `Confidence: ${analysis.roleConfidence}%` : '';
+    return `<span class="mini-role-pill" title="${escapeHtml(conf)}">${escapeHtml(analysis.role)}</span>`;
+  }
+
+  function renderImportanceCellHtml(analysis) {
+    if (!analysis || !Number.isFinite(Number(analysis.importanceScore))) {
+      return '<span class="cell-unknown">Unknown</span>';
+    }
+    const imp = Number(analysis.importanceScore);
+    const tone = getScoreToneClass(imp);
+    const conf = Number.isFinite(Number(analysis.importanceConfidence)) ? `Confidence: ${analysis.importanceConfidence}%` : '';
+    return `<span class="mini-score-pill ${tone}" title="${escapeHtml(conf)}">${imp}/100</span>`;
+  }
+
+  function sortByImportanceDescending() {
+    appState.sortColumn = 'importance';
+    appState.sortAscending = false;
+    updateSortIndicators();
+    applyFilterAndRender();
+  }
+
+  function updateRowAnalysisCellsInDom(rowIndex, analysis) {
+    const tr = elements.referencesTbody.querySelector(`tr.ref-row[data-idx="${rowIndex}"]`);
+    if (!tr) return;
+
+    const purposeCell = tr.querySelector('.col-purpose');
+    if (purposeCell) purposeCell.innerHTML = renderPurposeCellHtml(analysis);
+
+    const importanceCell = tr.querySelector('.col-importance');
+    if (importanceCell) importanceCell.innerHTML = renderImportanceCellHtml(analysis);
+
+    if (appState.expandedRowIndex === rowIndex) {
+      const detailRow = tr.nextElementSibling;
+      if (detailRow && detailRow.classList.contains('analysis-detail-row')) {
+        const ref = appState.references.find(r => r.originalIndex === rowIndex);
+        if (ref) {
+          renderAnalysisResult(detailRow.querySelector('.analysis-panel'), analysis, ref, tr);
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // Batch Analysis & Paper-Level Progress Bar
+  // =========================================================================
+
+  const BATCH_SIZE = 8;
+  const BATCH_CONCURRENCY = 2;
+  const BATCH_QUIPS = [
+    'Weighing each citation against the paper\'s core claims...',
+    'Separating foundational pillars from polite footnotes...',
+    'Cross-checking abstracts and in-text citation trails...',
+    'Distilling scholarly roles & confidence scores with Gemini...',
+    'Mapping who carried the methodology vs. who set the stage...'
+  ];
+
+  function cancelBatchAnalysis() {
+    if (appState.batchAbortController) {
+      appState.batchAbortController.abort();
+      appState.batchAbortController = null;
+    }
+    appState.isBatchAnalyzing = false;
+    if (elements.analyzeAllBtn) {
+      elements.analyzeAllBtn.classList.remove('is-running');
+      elements.analyzeAllBtnText.textContent = 'Analyze All';
+    }
+  }
+
+  function updateBatchProgressDisplay({ done, total, startTime, currentLabel, model, isDone, wasAborted }) {
+    const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+    const elapsedSec = Math.max(0.1, (Date.now() - startTime) / 1000);
+
+    elements.batchProgressFill.style.width = `${pct}%`;
+    elements.batchProgressCount.textContent = `${done} / ${total} papers (${pct}%)`;
+
+    if (model) {
+      elements.batchModelBadge.textContent = model;
+      elements.batchModelBadge.classList.remove('hidden');
+    }
+
+    if (isDone) {
+      elements.batchProgressEta.textContent = `Completed in ${elapsedSec.toFixed(1)}s`;
+    } else if (wasAborted) {
+      elements.batchProgressEta.textContent = `Stopped at ${elapsedSec.toFixed(1)}s`;
+    } else if (done > 0 && done < total) {
+      const rate = done / elapsedSec;
+      const etaSec = Math.max(1, Math.round((total - done) / rate));
+      elements.batchProgressEta.textContent = `${elapsedSec.toFixed(0)}s elapsed • ~${etaSec}s left`;
+    } else {
+      elements.batchProgressEta.textContent = `${elapsedSec.toFixed(0)}s elapsed`;
+    }
+
+    if (currentLabel !== undefined) {
+      elements.batchCurrentItem.textContent = currentLabel;
+    }
+
+    // Live highlights: top paper + role breakdown
+    if (appState.analysisCache.size > 0) {
+      let topEntry = null;
+      let topRef = null;
+      const roleCounts = new Map();
+
+      for (const ref of appState.references) {
+        const analysis = appState.analysisCache.get(ref.originalIndex);
+        if (!analysis) continue;
+        roleCounts.set(analysis.role, (roleCounts.get(analysis.role) || 0) + 1);
+        if (!topEntry || analysis.importanceScore > topEntry.importanceScore) {
+          topEntry = analysis;
+          topRef = ref;
+        }
+      }
+
+      if (topEntry && topRef) {
+        elements.batchHighlights.classList.remove('hidden');
+        const shortTitle = topRef.title.length > 52 ? `${topRef.title.slice(0, 52)}...` : topRef.title;
+        elements.batchTopPaper.innerHTML = `<strong>Top Claim Support:</strong> <span>${escapeHtml(shortTitle)}</span> <span class="mini-score-pill ${getScoreToneClass(topEntry.importanceScore)}">${topEntry.importanceScore}/100</span>`;
+        const sortedRoles = Array.from(roleCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 5);
+        elements.batchRoleChips.innerHTML = sortedRoles
+          .map(([role, count]) => `<span class="batch-role-chip">${escapeHtml(role)}: ${count}</span>`)
+          .join('');
+      }
+    }
+  }
+
+  async function startBatchAnalysis() {
+    if (!appState.paper || appState.references.length === 0 || appState.isBatchAnalyzing) return;
+
+    const total = appState.references.length;
+    const pending = appState.references.filter(ref => !appState.analysisCache.has(ref.originalIndex));
+
+    if (pending.length === 0) {
+      elements.batchProgressPanel.classList.remove('hidden', 'active');
+      elements.batchProgressPanel.classList.add('done');
+      elements.batchDismissBtn.classList.remove('hidden');
+      elements.batchStatusTitle.textContent = 'All cited papers are already analyzed!';
+      updateBatchProgressDisplay({
+        done: total,
+        total,
+        startTime: Date.now(),
+        currentLabel: 'Click any row to inspect full explanations and confidence details.',
+        isDone: true
+      });
+      showToast('All references already analyzed');
+      return;
+    }
+
+    const controller = new AbortController();
+    appState.isBatchAnalyzing = true;
+    appState.batchAbortController = controller;
+    const requestGeneration = appState.scanGeneration;
+    const startTime = Date.now();
+
+    elements.analyzeAllBtn.classList.add('is-running');
+    elements.analyzeAllBtnText.textContent = 'Stop Analysis';
+
+    elements.batchProgressPanel.classList.remove('hidden', 'done');
+    elements.batchProgressPanel.classList.add('active');
+    elements.batchDismissBtn.classList.add('hidden');
+    elements.batchHighlights.classList.add('hidden');
+    elements.batchModelBadge.classList.add('hidden');
+
+    let quipIndex = 0;
+    elements.batchStatusTitle.textContent = BATCH_QUIPS[0];
+
+    const chunks = [];
+    for (let i = 0; i < pending.length; i += BATCH_SIZE) {
+      chunks.push(pending.slice(i, i + BATCH_SIZE));
+    }
+
+    let completedCount = total - pending.length;
+    let activeModel = '';
+    let firstError = null;
+    let lastCurrentLabel = `Queued ${pending.length} papers in ${chunks.length} batch${chunks.length === 1 ? '' : 'es'}...`;
+
+    updateBatchProgressDisplay({
+      done: completedCount,
+      total,
+      startTime,
+      currentLabel: lastCurrentLabel
+    });
+
+    const uiTimer = setInterval(() => {
+      if (!appState.isBatchAnalyzing) return;
+      const elapsed = Date.now() - startTime;
+      const nextQuip = Math.floor(elapsed / 3500) % BATCH_QUIPS.length;
+      if (nextQuip !== quipIndex) {
+        quipIndex = nextQuip;
+        elements.batchStatusTitle.textContent = BATCH_QUIPS[quipIndex];
+      }
+      updateBatchProgressDisplay({
+        done: completedCount,
+        total,
+        startTime,
+        model: activeModel
+      });
+    }, 250);
+
+    let nextChunkIdx = 0;
+
+    async function worker() {
+      while (nextChunkIdx < chunks.length && !controller.signal.aborted && requestGeneration === appState.scanGeneration) {
+        const myIdx = nextChunkIdx++;
+        const chunk = chunks[myIdx];
+        const preview = chunk[0]?.title ? chunk[0].title.slice(0, 50) : 'papers';
+        const extra = chunk.length > 1 ? ` + ${chunk.length - 1} more` : '';
+        lastCurrentLabel = `Batch ${myIdx + 1}/${chunks.length}: "${preview}${chunk[0]?.title?.length > 50 ? '...' : ''}"${extra}`;
+
+        updateBatchProgressDisplay({
+          done: completedCount,
+          total,
+          startTime,
+          currentLabel: lastCurrentLabel,
+          model: activeModel
+        });
+
+        try {
+          const response = await fetch('/api/analyze-citations-batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              originalPaper: appState.paper,
+              citedPapers: chunk.map(r => ({
+                id: r.originalIndex,
+                title: r.title,
+                authors: r.authors,
+                year: r.year,
+                venue: r.venue,
+                doi: r.doi,
+                url: r.url,
+                abstract: r.abstract || ''
+              }))
+            })
+          });
+
+          const data = await response.json();
+          if (requestGeneration !== appState.scanGeneration) return;
+
+          if (!response.ok || !data.success || !Array.isArray(data.results)) {
+            throw new Error(data?.error || 'Batch analysis request failed.');
+          }
+
+          if (data.model) activeModel = data.model;
+
+          for (const item of data.results) {
+            appState.analysisCache.set(item.id, item);
+            updateRowAnalysisCellsInDom(item.id, item);
+          }
+          completedCount = Math.min(total, completedCount + chunk.length);
+          updateBatchProgressDisplay({
+            done: completedCount,
+            total,
+            startTime,
+            currentLabel: `Finished batch ${myIdx + 1}/${chunks.length}`,
+            model: activeModel
+          });
+        } catch (err) {
+          if (err.name === 'AbortError') return;
+          if (!firstError) firstError = err;
+          if (err.message && err.message.toLowerCase().includes('not configured')) {
+            controller.abort();
+            return;
+          }
+          completedCount = Math.min(total, completedCount + chunk.length);
+        }
+      }
+    }
+
+    const workers = Array.from({ length: Math.min(BATCH_CONCURRENCY, chunks.length) }, () => worker());
+    await Promise.all(workers);
+    clearInterval(uiTimer);
+
+    if (requestGeneration !== appState.scanGeneration) return;
+
+    const wasAborted = controller.signal.aborted && !firstError;
+    appState.isBatchAnalyzing = false;
+    appState.batchAbortController = null;
+    elements.analyzeAllBtn.classList.remove('is-running');
+    elements.analyzeAllBtnText.textContent = 'Analyze All';
+    elements.batchProgressPanel.classList.remove('active');
+    elements.batchDismissBtn.classList.remove('hidden');
+
+    const analyzedTotal = appState.references.filter(r => appState.analysisCache.has(r.originalIndex)).length;
+
+    if (analyzedTotal > 0) {
+      sortByImportanceDescending();
+    }
+
+    if (firstError) {
+      elements.batchStatusTitle.textContent = `Analyzed ${analyzedTotal} of ${total} papers (some failed)`;
+      updateBatchProgressDisplay({
+        done: analyzedTotal,
+        total,
+        startTime,
+        currentLabel: firstError.message,
+        model: activeModel,
+        wasAborted: true
+      });
+      showToast(firstError.message, true);
+    } else if (wasAborted) {
+      elements.batchStatusTitle.textContent = `Paused at ${analyzedTotal} of ${total} papers`;
+      updateBatchProgressDisplay({
+        done: analyzedTotal,
+        total,
+        startTime,
+        currentLabel: 'Click Analyze All again to resume remaining papers.',
+        model: activeModel,
+        wasAborted: true
+      });
+    } else {
+      elements.batchProgressPanel.classList.add('done');
+      elements.batchStatusTitle.textContent = `Completed analysis for ${analyzedTotal} cited papers`;
+      updateBatchProgressDisplay({
+        done: analyzedTotal,
+        total,
+        startTime,
+        currentLabel: 'Click any row for full explanations & confidence scores, or export CSV/JSON.',
+        model: activeModel,
+        isDone: true
+      });
+      showToast(`Analyzed ${analyzedTotal} cited papers`);
+    }
   }
 
   // Boot Application

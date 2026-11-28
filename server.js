@@ -4,9 +4,19 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { scanBibliography } from './lib/extractor.js';
 import { extractDoisFromText, enrichDois, lookupDoiByTitle } from './lib/text_parser.js';
+import { loadEnvFiles, analyzeCitation, analyzeCitationsBatch } from './lib/gemini_analyzer.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+loadEnvFiles(__dirname);
+
+function isGeminiConfigured() {
+  if (!process.env.GEMINI_API_KEY && !process.env.GOOGLE_API_KEY) {
+    loadEnvFiles(__dirname);
+  }
+  return Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY);
+}
 
 const app = express();
 const PORT = process.env.PORT || 8085;
@@ -20,7 +30,12 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'healthy', app: 'Dwelve', timestamp: new Date().toISOString() });
+  res.json({
+    status: 'healthy',
+    app: 'Dwelve',
+    geminiConfigured: isGeminiConfigured(),
+    timestamp: new Date().toISOString()
+  });
 });
 
 // API 1: Scan bibliography of an academic paper URL / DOI / arXiv
@@ -110,6 +125,87 @@ app.get('/api/lookup-doi', async (req, res) => {
     res.json({ success: true, match });
   } catch (err) {
     res.status(500).json({ success: false, error: 'Lookup failed: ' + err.message });
+  }
+});
+
+// API 4: Analyze cited paper role and importance using system-configured Gemini API
+app.post('/api/analyze-citation', async (req, res) => {
+  const { originalPaper, citedPaper } = req.body || {};
+
+  if (!originalPaper?.title || !citedPaper?.title) {
+    return res.status(400).json({
+      success: false,
+      error: 'Both originalPaper.title and citedPaper.title are required.'
+    });
+  }
+
+  isGeminiConfigured();
+
+  try {
+    const analysis = await analyzeCitation({
+      originalPaper,
+      citedPaper
+    });
+    res.json({ success: true, analysis });
+  } catch (err) {
+    console.error('[Gemini Analyze Error]:', err.message);
+    if (err.code === 'MISSING_API_KEY') {
+      return res.status(503).json({
+        success: false,
+        code: 'SERVICE_UNCONFIGURED',
+        error: 'Gemini citation analysis is not configured on the server. Set GEMINI_API_KEY in the server environment or .env file.'
+      });
+    }
+    res.status(err.status || 502).json({
+      success: false,
+      code: err.code || 'ANALYSIS_FAILED',
+      error: err.message || 'Failed to analyze citation with Gemini.'
+    });
+  }
+});
+
+// API 5: Batch analyze multiple cited papers (1-20) against one original paper
+app.post('/api/analyze-citations-batch', async (req, res) => {
+  const { originalPaper, citedPapers } = req.body || {};
+
+  if (!originalPaper?.title || !Array.isArray(citedPapers) || citedPapers.length === 0 || citedPapers.length > 20) {
+    return res.status(400).json({
+      success: false,
+      error: 'originalPaper.title and 1 to 20 citedPapers entries are required.'
+    });
+  }
+
+  for (const item of citedPapers) {
+    if (item?.id === undefined || item?.id === null || !item?.title) {
+      return res.status(400).json({
+        success: false,
+        error: 'Each item in citedPapers must include an id and title.'
+      });
+    }
+  }
+
+  isGeminiConfigured();
+
+  try {
+    const out = await analyzeCitationsBatch({
+      originalPaper,
+      citedPapers
+    });
+    res.json({ success: true, model: out.model, results: out.results });
+  } catch (err) {
+    console.error('[Gemini Batch Analyze Error]:', err.message);
+    if (err.code === 'MISSING_API_KEY') {
+      return res.status(503).json({
+        success: false,
+        code: 'SERVICE_UNCONFIGURED',
+        error: 'Gemini citation analysis is not configured on the server. Set GEMINI_API_KEY in the server environment or .env file.'
+      });
+    }
+    res.status(err.status || 502).json({
+      success: false,
+      code: err.code || 'ANALYSIS_FAILED',
+      error: err.message || 'Failed to batch-analyze citations with Gemini.'
+    });
   }
 });
 

@@ -326,6 +326,13 @@
 
           <!-- Actions & Export Buttons -->
           <div class="toolbar-actions">
+            <button id="analyzeAllBtn" class="action-btn gemini-batch-btn" title="Analyze all cited papers in parallel batches with Gemini">
+              <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none">
+                <path d="M12 2L14.5 9.5L22 12L14.5 14.5L12 22L9.5 14.5L2 12L9.5 9.5L12 2Z"></path>
+              </svg>
+              <span id="analyzeAllBtnText">Analyze All</span>
+            </button>
+
             <button id="copyAllDoisBtn" class="action-btn secondary-btn" title="Copy all resolved DOIs to clipboard">
               <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none">
                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
@@ -368,6 +375,35 @@
           </div>
         </div>
 
+        <!-- Batch Analysis Progress Bar -->
+        <div id="batchProgressPanel" class="batch-progress-panel hidden" aria-live="polite">
+          <div class="batch-progress-header">
+            <div class="batch-status-left">
+              <span id="batchPulseDot" class="batch-pulse-dot"></span>
+              <span id="batchStatusTitle" class="batch-status-title">Preparing citation analysis...</span>
+            </div>
+            <div class="batch-status-right">
+              <span id="batchModelBadge" class="evidence-pill hidden"></span>
+              <span id="batchProgressEta" class="batch-progress-eta"></span>
+              <strong id="batchProgressCount" class="batch-progress-count">0 / 0 (0%)</strong>
+              <button type="button" id="batchDismissBtn" class="clear-filter-btn hidden" title="Hide progress summary">×</button>
+            </div>
+          </div>
+
+          <div class="batch-progress-track">
+            <div id="batchProgressFill" class="batch-progress-fill" style="width: 0%"></div>
+          </div>
+
+          <div class="batch-progress-sub">
+            <span id="batchCurrentItem" class="batch-current-item">Starting up...</span>
+          </div>
+
+          <div id="batchHighlights" class="batch-highlights hidden">
+            <div id="batchTopPaper" class="batch-top-paper"></div>
+            <div id="batchRoleChips" class="batch-role-chips"></div>
+          </div>
+        </div>
+
         <!-- References Table Container -->
         <div class="table-container">
           <table class="data-table" id="referencesTable">
@@ -384,6 +420,14 @@
                 </th>
                 <th class="col-year sortable" data-sort="year">
                   <span>Year</span>
+                  <span class="sort-indicator"></span>
+                </th>
+                <th class="col-purpose sortable" data-sort="purpose">
+                  <span>Purpose</span>
+                  <span class="sort-indicator"></span>
+                </th>
+                <th class="col-importance sortable" data-sort="importance">
+                  <span>Importance</span>
                   <span class="sort-indicator"></span>
                 </th>
                 <th class="col-doi sortable" data-sort="doi">
@@ -413,6 +457,9 @@
         <div class="table-footer">
           <div class="table-pagination-info">
             Showing <strong id="visibleRowCount">0</strong> of <strong id="totalRowCount">0</strong> references
+          </div>
+          <div class="table-hint">
+            Click any row to analyze its role &amp; importance with Gemini
           </div>
         </div>
       </div>

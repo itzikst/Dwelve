@@ -62,6 +62,17 @@ npm start
 ```
 Open [http://localhost:8085](http://localhost:8085) in your browser.
 
+### Configuration (Gemini Citation Analysis)
+
+Clicking any cited paper row—or clicking **Analyze All** for batched processing—analyzes its role in the original paper and its importance for supporting the paper's claims using the Gemini API configured on the server:
+
+```bash
+cp .env.example .env
+# Then set GEMINI_API_KEY in .env (and optionally GEMINI_MODEL, default: gemini-3.5-flash-lite)
+```
+
+You can also provide `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) as a system environment variable. Users never need to enter an API key in the browser.
+
 ---
 
 ## 🧪 Testing
