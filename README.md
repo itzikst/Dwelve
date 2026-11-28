@@ -75,6 +75,29 @@ You can also provide `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) as a system environm
 
 ---
 
+## ☁️ Cloud Run Deployment & Two-Project GCP Architecture
+
+Dwelve is deployed on **Google Cloud Run** (`me-west1`) using **two separate GCP projects** intentionally:
+
+| GCP Project | Billing Enabled? | Purpose |
+| :--- | :--- | :--- |
+| **`dwelve-2026`** | **No (Unbilled)** | Owns the Gemini API (`generativelanguage.googleapis.com`) and the restricted `GEMINI_API_KEY`. Keeping this project unbilled keeps Gemini API calls on the **Free Tier** ($0), because linking a billing account to the project that owns the API key automatically upgrades that key to the Paid Tier. |
+| **`dwelve-app`** | **Yes** | Hosts the Cloud Run service (`dwelve`), Cloud Build, and Artifact Registry (scaling to zero on Cloud Run's Always Free tier). Receives `dwelve-2026`'s `GEMINI_API_KEY` via Cloud Run environment variables. |
+
+> **Why this split?** On Google Cloud, Cloud Run requires a linked billing account, while Gemini API tiering (Free vs. Paid) is tied to whether the *project owning the API key* has billing enabled. Splitting hosting and the Gemini key across two projects keeps both Cloud Run and Gemini within free tiers, at the minor cost of managing two GCP projects.
+
+### Redeploying to Cloud Run
+
+```bash
+# Deploy code updates to dwelve-app (existing Cloud Run env vars like GEMINI_API_KEY are preserved)
+gcloud run deploy dwelve --project=dwelve-app --region=me-west1 --source=.
+
+# To update environment variables explicitly later:
+gcloud run services update dwelve --project=dwelve-app --region=me-west1 --update-env-vars="GEMINI_MODEL=gemini-3.5-flash-lite"
+```
+
+---
+
 ## 🧪 Testing
 
 ```bash
